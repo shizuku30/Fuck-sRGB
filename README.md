@@ -32,6 +32,14 @@ A mode change restarts DWM and can briefly blank the screen. The application rem
 
 Display notifications and a two-second monitor update the HDR and DWM state. A normal SDR output does not use the patched HDR conversion path; restoration also clears the edits when the desktop no longer has active HDR.
 
+### SDR windows that change brightness when a popup opens
+
+An SDR sRGB window may use a hardware overlay (MPO) or DirectFlip when unobscured, bypassing the patched conversion. If a popup causes the window to be composited again, its shadows can jump between the Windows curve and the selected gamma without any mode change in the tray.
+
+On the verified **`dwmcore.dll` 10.0.26100.9949 x64 image**, select **Keep SDR overlays in DWM** in the tray while HDR is active. Select a non-Native curve if needed. This experimental option keeps unprotected, full-range sRGB/BT.709 RGB candidates on the DWM compositing path instead of promoting them to MPO or DirectFlip. It leaves other surface color spaces and the protected-content policy in place. No system-wide MPO setting is changed.
+
+Toggling an active overlay fix restarts DWM once, like changing the gamma mode. Use the same menu item or **Native** to reverse it. The option is off by default and is not saved by the tray. With an active WCG SDR display (Windows automatic color management), an unknown display state or an unsupported DWM image, no new overlay patch is applied. The existing HDR-aware gamma behavior remains available.
+
 ### Command line
 
 ```bat
@@ -39,6 +47,8 @@ Fuck-sRGB.exe --gamma22 --quiet
 ```
 
 `--gamma22` selects gamma 2.2 at startup. Without it, the tray initially follows the currently observed DWM mode. `--quiet` suppresses warning/error dialogs; errors and state transitions are recorded in `logs/startup.log` beside the executable. The tray icon remains available. `--windows-only` is accepted as a compatibility alias; this build is always DWM-only.
+
+`--compose-sdr-overlays` requests the same optional overlay fix at startup. Use it with `--gamma22` to enable both in one DWM restart. The installer does not add it to the sign-in task automatically.
 
 ## Elevated, silent startup at sign-in
 
@@ -75,14 +85,14 @@ The scanner parses DXBC libraries in the read-only data section of the on-disk s
 ## Limitations
 
 - Applications can linearize SDR themselves or combine SDR and HDR into scRGB/PQ before submission. DWM cannot reliably recover the original SDR curve from those pixels. Such paths may require an application-specific setting; this build does not patch browsers to force them onto another path.
-- Independent-flip or true exclusive-fullscreen presentation can bypass the patched conversion. A video codec or container tag does not prove which presentation path is used.
+- The overlay option covers the verified DWM candidate path, not true exclusive fullscreen and not surfaces that an app already converted to scRGB or PQ. Compositing eligible surfaces instead of scanning them out directly can increase GPU work.
 - The edits target SDR transfer branches, not native linear scRGB or HDR10 PQ. Software capture checks describe the tested signal path, not the monitor's optical EOTF, ICC calibration, or all possible driver presentation paths.
 - HDR deactivation and restoration are detected asynchronously. Switching modes can briefly blank the screen; do not use repeated DWM restarts as a rapid visual comparison tool.
 - Quiet startup cannot fix an unsupported shader layout or missing process privileges. Consult the log and tray status instead of assuming the desired curve was applied.
 
 ## Build and checks
 
-To build and package a Windows x64 deployment ZIP with MSVC, run `./package-release.ps1` from PowerShell. The script discovers the installed x64 C++ toolchain, builds with `/W4 /WX /MT`, runs the HDR policy checks, and writes the ZIP plus SHA-256 checksum to `dist/`. The package includes installation/removal entries and records its source revision; it contains no machine-specific logs or scheduled-task exports. Target PCs do not need MSVC or Python.
+To build and package a Windows x64 deployment ZIP with MSVC, run `./package-release.ps1` from PowerShell. The script discovers the installed x64 C++ toolchain, builds with `/W4 /WX /MT`, runs the HDR policy and overlay image checks, and writes the ZIP plus SHA-256 checksum to `dist/`. The package includes installation/removal entries and records its source revision; it contains no machine-specific logs or scheduled-task exports. Target PCs do not need MSVC or Python.
 
 After extracting the package, `install.cmd` installs the elevated sign-in task; `remove-startup.cmd` removes it. These entries select RemoteSigned for their PowerShell process only and do not change global execution policy. Internet-marked downloads remain subject to RemoteSigned checks and organizational policy. See `DEPLOY.zh-CN.txt` for deployment and manual setup instructions.
 
@@ -98,6 +108,13 @@ The HDR policy checks do not change display state or patch DWM:
 ```bat
 cl /nologo /std:c++17 /W4 /WX /O2 /utf-8 /EHsc /MT /Fe:hdr-policy.exe tests\hdr-policy.cpp /link bcrypt.lib advapi32.lib user32.lib shell32.lib
 hdr-policy.exe
+```
+
+To verify the optional overlay image, run the following in the same developer prompt. It maps the DLL as a test fixture in its own process, verifies the combined patch and rollback, and skips unrecognized files.
+
+```bat
+cl /nologo /std:c++17 /W4 /WX /O2 /utf-8 /EHsc /MT /guard:cf /Fe:overlay-image.exe tests\overlay-image.cpp /link /guard:cf bcrypt.lib advapi32.lib user32.lib shell32.lib
+overlay-image.exe
 ```
 
 ## Acknowledgments

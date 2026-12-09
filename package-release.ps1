@@ -36,6 +36,10 @@ $commands = @'
 @cl /nologo /std:c++17 /W4 /WX /O2 /utf-8 /EHsc /MT /Fo"%SRGB_PACKAGE_BUILD%\policy.obj" /Fe"%SRGB_PACKAGE_BUILD%\hdr-policy.exe" "%SRGB_PACKAGE_ROOT%\tests\hdr-policy.cpp" /link bcrypt.lib advapi32.lib user32.lib shell32.lib
 @if errorlevel 1 exit /b %errorlevel%
 @"%SRGB_PACKAGE_BUILD%\hdr-policy.exe"
+@if errorlevel 1 exit /b %errorlevel%
+@cl /nologo /std:c++17 /W4 /WX /O2 /utf-8 /EHsc /MT /guard:cf /Fo"%SRGB_PACKAGE_BUILD%\overlay-image.obj" /Fe"%SRGB_PACKAGE_BUILD%\overlay-image.exe" "%SRGB_PACKAGE_ROOT%\tests\overlay-image.cpp" /link /guard:cf bcrypt.lib advapi32.lib user32.lib shell32.lib
+@if errorlevel 1 exit /b %errorlevel%
+@"%SRGB_PACKAGE_BUILD%\overlay-image.exe"
 @exit /b %errorlevel%
 '@
 $batch = Join-Path $build 'build.cmd'

@@ -12,7 +12,12 @@ static_assert(!canSelectMode(Mode::Gamma22, HdrState::Inactive, Mode::Srgb, fals
 static_assert(!canSelectMode(Mode::Gamma22, HdrState::Unavailable, Mode::Srgb, false));
 static_assert(!canSelectMode(Mode::Gamma22, HdrState::Active, Mode::Unknown, false));
 static_assert(!canSelectMode(Mode::Gamma22, HdrState::Active, Mode::Srgb, true));
+static_assert(!shouldApplyMode({HdrState::Inactive, false}, true));
+static_assert(!shouldApplyMode({HdrState::Unavailable, false}, true));
+static_assert(!shouldApplyMode({HdrState::Active, true}, true));
+static_assert(shouldApplyMode({HdrState::Active, true}, false));
+static_assert(shouldApplyMode({HdrState::Active, false}, true));
 
 int main() {
-    puts("HDR policy checks passed: no HDR -> Native; unknown -> no automatic change.");
+    puts("HDR policy checks passed: no HDR -> Native; unknown -> no change; WCG SDR -> skip overlay fix.");
 }

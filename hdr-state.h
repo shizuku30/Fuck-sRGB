@@ -16,27 +16,39 @@ constexpr bool canSelectMode(Mode mode, HdrState hdr, Mode current, bool busy) {
         (mode == Mode::Srgb || hdr == HdrState::Active);
 }
 
-inline HdrState detectHdr() noexcept {
+struct HdrDisplayState {
+    HdrState hdr = HdrState::Unavailable;
+    bool hasWideColorSdr = false;
+};
+
+constexpr bool shouldApplyMode(HdrDisplayState display, bool composeSdrOverlays) {
+    // The verified DWM render-target flag can also be set for WCG SDR.
+    return display.hdr == HdrState::Active && (!composeSdrOverlays || !display.hasWideColorSdr);
+}
+
+inline HdrDisplayState hdrState() noexcept {
     try {
         constexpr UINT32 flags = QDC_ONLY_ACTIVE_PATHS;
         UINT32 count = 0, pathModeCount = 0;
-        if (GetDisplayConfigBufferSizes(flags, &count, &pathModeCount)) return HdrState::Unavailable;
+        if (GetDisplayConfigBufferSizes(flags, &count, &pathModeCount)) return {};
         std::vector<DISPLAYCONFIG_PATH_INFO> paths(count);
         std::vector<DISPLAYCONFIG_MODE_INFO> modes(pathModeCount);
         if (QueryDisplayConfig(flags, &count, paths.data(), &pathModeCount, modes.data(), nullptr))
-            return HdrState::Unavailable;
+            return {};
         unsigned hdrCount = 0;
+        bool wideColorSdr = false;
         for (UINT32 i = 0; i < count; ++i) {
             const auto& target = paths[i].targetInfo;
             DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 info{};
             info.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
                            sizeof(info), target.adapterId, target.id};
-            if (DisplayConfigGetDeviceInfo(&info.header)) return HdrState::Unavailable;
+            if (DisplayConfigGetDeviceInfo(&info.header)) return {};
             if (info.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR) ++hdrCount;
+            if (info.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG) wideColorSdr = true;
         }
         // 只看已开启的 HDR，不把 HDR 能力或 SDR 自动色彩管理当作 HDR。
-        return hdrStateFromCount(hdrCount);
+        return {hdrStateFromCount(hdrCount), wideColorSdr};
     } catch (...) {
-        return HdrState::Unavailable;
+        return {};
     }
 }

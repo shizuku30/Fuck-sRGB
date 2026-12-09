@@ -1,5 +1,4 @@
 #include "tray-core.h"
-#include "hdr-state.h"
 
 constexpr wchar_t title[] = L"Fuck sRGB";
 constexpr wchar_t windowClass[] = L"Codex.SdrGamma.Tray.1";
@@ -8,6 +7,7 @@ constexpr UINT iconMessage = WM_APP + 1;
 constexpr UINT doneMessage = WM_APP + 2;
 constexpr UINT firstMode = 100;
 constexpr UINT exitCommand = 110;
+constexpr UINT overlaysCommand = 111;
 constexpr UINT iconResource = 101;
 constexpr const wchar_t* modes[] = {
     L"Native", L"Gamma2.2", L"Gamma2.4", L"Linear"
@@ -44,9 +44,9 @@ std::wstring errorText(Failure failure) {
 
 class Tray {
 public:
-    explicit Tray(HINSTANCE instance, bool quiet, bool gamma22)
+    explicit Tray(HINSTANCE instance, bool quiet, bool gamma22, bool composeSdrOverlays)
         : icon_(LoadIconW(instance, MAKEINTRESOURCEW(iconResource))),
-          quiet_(quiet), startGamma22_(gamma22) {
+          quiet_(quiet), startGamma22_(gamma22), composeSdrOverlays_(composeSdrOverlays) {
         if (!icon_) fail(L"Load tray icon");
     }
 
@@ -67,17 +67,16 @@ public:
         if (!ChangeWindowMessageFilterEx(hwnd_, iconMessage, MSGFLT_ALLOW, nullptr) ||
             !ChangeWindowMessageFilterEx(hwnd_, taskbarCreated_, MSGFLT_ALLOW, nullptr))
             fail(L"Connect to the Windows taskbar");
-        hdr_ = detectHdr();
+        display_ = hdrState();
         if (!refresh()) report(error_, MB_ICONWARNING);
         if (!addIcon()) fail(L"Add tray icon");
         if (!SetTimer(hwnd_, 1, 2000, nullptr)) fail(L"Start display monitoring");
         desired_ = startGamma22_ ? Mode::Gamma22 : current_.mode;
-        logMessage(L"Started DWM-only; HDR=" + std::to_wstring(static_cast<unsigned>(hdr_)) +
+        logMessage(L"Started DWM-only; HDR=" + std::to_wstring(static_cast<unsigned>(display_.hdr)) +
                    L"; actual=" + std::to_wstring(index(current_.mode)) +
-                   L"; desired=" + std::to_wstring(index(desired_)));
-        const Mode target = automaticTarget(desired_, hdr_);
-        if (current_.mode != Mode::Unknown && index(target) < selectableCount && target != current_.mode)
-            startWork(target);
+                   L"; desired=" + std::to_wstring(index(desired_)) +
+                   L"; SDR overlays=" + std::to_wstring(static_cast<unsigned>(current_.overlays)));
+        reconcile();
 
         MSG msg{};
         int status;
@@ -98,14 +97,17 @@ private:
     HWND hwnd_{};
     HICON icon_{};
     const bool quiet_, startGamma22_;
+    bool composeSdrOverlays_;
     Mode desired_ = Mode::Srgb;
     bool automaticBlocked_ = false;
     UINT taskbarCreated_{};
     Patcher patcher_;
     Current current_{};
     Current result_{};
-    HdrState hdr_ = HdrState::Unavailable;
+    HdrDisplayState display_{};
+    HdrDisplayState workDisplay_{};
     bool busy_ = false;
+    bool deferred_ = false;
     std::wstring error_, workerError_;
     std::thread worker_;
 
@@ -135,13 +137,18 @@ private:
 
     void tooltip(NOTIFYICONDATAW& info) const {
         const wchar_t* status = L"Checking DWM";
-        if (hdr_ == HdrState::Inactive) status = L"HDR inactive";
-        else if (hdr_ == HdrState::Unavailable) status = L"HDR status unavailable";
+        if (display_.hdr == HdrState::Inactive) status = L"HDR inactive";
+        else if (display_.hdr == HdrState::Unavailable) status = L"HDR status unavailable";
         else if (busy_) status = L"Applying gamma";
         else if (!error_.empty()) status = L"DWM verification failed";
         else if (index(current_.mode) < selectableCount) status = modes[index(current_.mode)];
         else if (current_.mode == Mode::LegacyGamma26) status = L"Legacy gamma active";
-        swprintf_s(info.szTip, L"%ls · %ls", title, status);
+        const wchar_t* overlay = L"";
+        if (current_.overlays == dwmOverlays::State::Composited)
+            overlay = L" · SDR overlays composited";
+        else if (composeSdrOverlays_ && display_.hdr == HdrState::Active && !busy_ && desired_ != Mode::Srgb)
+            overlay = overlayEligible() ? L" · SDR overlay fix inactive" : L" · SDR overlay fix unavailable";
+        swprintf_s(info.szTip, L"%ls · %ls%ls", title, status, overlay);
     }
 
     bool addIcon() const {
@@ -163,11 +170,11 @@ private:
     }
 
     void refreshHdr() {
-        const auto state = detectHdr();
-        if (hdr_ == state) return;
-        hdr_ = state;
+        const auto state = hdrState();
+        if (sameDisplays(display_, state)) return;
+        display_ = state;
         automaticBlocked_ = false;
-        logMessage(L"HDR state=" + std::to_wstring(static_cast<unsigned>(hdr_)));
+        logMessage(L"HDR state=" + std::to_wstring(static_cast<unsigned>(display_.hdr)));
         updateTooltip();
     }
 
@@ -189,13 +196,13 @@ private:
 
     void menu(POINT where) {
         refreshHdr();
-        const bool active = hdr_ == HdrState::Active;
+        const bool active = display_.hdr == HdrState::Active;
         if (active && !busy_ && current_.mode == Mode::Unknown) { refresh(); updateTooltip(); }
         HMENU popup = CreatePopupMenu();
         if (!popup) return;
         for (UINT i = 0; i < selectableCount; ++i) {
             UINT flags = MF_STRING;
-            if (!canSelectMode(static_cast<Mode>(i), hdr_, current_.mode, busy_)) flags |= MF_GRAYED;
+            if (!canSelectMode(static_cast<Mode>(i), display_.hdr, current_.mode, busy_)) flags |= MF_GRAYED;
             AppendMenuW(popup, flags, firstMode + i, modes[i]);
         }
         if (index(current_.mode) < selectableCount) {
@@ -208,6 +215,9 @@ private:
                         !error_.empty() ? L"DWM verification failed" : L"Select a mode to replace legacy gamma");
         }
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+        UINT flags = MF_STRING | (overlayRequestedOrActive() ? MF_CHECKED : MF_UNCHECKED);
+        if (!canToggleOverlays()) flags |= MF_GRAYED;
+        AppendMenuW(popup, flags, overlaysCommand, L"Keep SDR overlays in DWM");
         AppendMenuW(popup, MF_STRING, exitCommand, L"Exit");
         SetForegroundWindow(hwnd_);
         auto command = TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -217,24 +227,53 @@ private:
         if (command) PostMessageW(hwnd_, WM_COMMAND, command, 0);
     }
 
-    void startWork(Mode mode) {
+    bool overlayEligible() const {
+        return current_.mode != Mode::Unknown && current_.overlays != dwmOverlays::State::Unavailable &&
+            shouldApplyMode(display_, true);
+    }
+
+    static bool sameDisplays(HdrDisplayState a, HdrDisplayState b) {
+        return a.hdr == b.hdr && a.hasWideColorSdr == b.hasWideColorSdr;
+    }
+
+    bool overlayRequestedOrActive() const {
+        return composeSdrOverlays_ || current_.overlays == dwmOverlays::State::Composited;
+    }
+
+    bool canToggleOverlays() const {
+        return !busy_ && (overlayRequestedOrActive() || overlayEligible());
+    }
+
+    void reconcile() {
+        if (busy_ || automaticBlocked_ || current_.mode == Mode::Unknown) return;
+        const Mode target = automaticTarget(desired_, display_.hdr);
+        if (index(target) >= selectableCount) return;
+        const bool overlays = target != Mode::Srgb && composeSdrOverlays_ && overlayEligible();
+        if (target != current_.mode || (current_.overlays == dwmOverlays::State::Composited) != overlays)
+            startWork(target, overlays);
+    }
+
+    void startWork(Mode mode, bool composeSdrOverlays) {
         if (busy_) return;
         const auto before = current_;
+        workDisplay_ = display_;
         busy_ = true;
         workerError_.clear();
         updateTooltip();
         try {
-            worker_ = std::thread([this, mode, before] {
+            worker_ = std::thread([this, mode, composeSdrOverlays, before] {
                 result_ = before;
-                if (mode == Mode::Srgb || detectHdr() == HdrState::Active) {
+                if (mode == Mode::Srgb || shouldApplyMode(hdrState(), composeSdrOverlays)) {
                     try {
-                        result_ = patcher_.set(mode);
+                        result_ = patcher_.set(mode, composeSdrOverlays);
                     } catch (const Failure& error) {
                         workerError_ = errorText(error);
                     } catch (...) {
                         workerError_ = L"Could not apply the gamma mode.";
                     }
                 }
+                deferred_ = result_.mode != mode ||
+                    (result_.overlays == dwmOverlays::State::Composited) != composeSdrOverlays;
                 PostMessageW(hwnd_, doneMessage, 0, 0);
             });
         } catch (...) {
@@ -247,11 +286,19 @@ private:
 
     void select(Mode mode) {
         refreshHdr();
-        if (!canSelectMode(mode, hdr_, current_.mode, busy_)) return;
+        if (!canSelectMode(mode, display_.hdr, current_.mode, busy_)) return;
         desired_ = mode;
         automaticBlocked_ = false;
-        if (mode == current_.mode) return;
-        startWork(mode);
+        reconcile();
+    }
+
+    void toggleOverlays() {
+        refreshHdr();
+        if (!canToggleOverlays()) return;
+        composeSdrOverlays_ = !overlayRequestedOrActive();
+        automaticBlocked_ = false;
+        reconcile();
+        updateTooltip();
     }
 
     LRESULT onMessage(UINT message, WPARAM wp, LPARAM lp) {
@@ -270,6 +317,8 @@ private:
             const auto command = LOWORD(wp);
             if (command >= firstMode && command < firstMode + selectableCount)
                 select(static_cast<Mode>(command - firstMode));
+            else if (command == overlaysCommand)
+                toggleOverlays();
             else if (command == exitCommand)
                 DestroyWindow(hwnd_);
             return 0;
@@ -281,7 +330,17 @@ private:
             if (workerError_.empty()) {
                 current_ = result_;
                 if (current_.mode != Mode::Unknown) error_.clear();
-                logMessage(L"DWM actual mode=" + std::to_wstring(index(current_.mode)));
+                // If HDR changed during the restart, do not immediately
+                // restart again on a stale display state.
+                if (deferred_) {
+                    refreshHdr();
+                    if (sameDisplays(workDisplay_, display_)) {
+                        automaticBlocked_ = true;
+                        logMessage(L"DWM change deferred; select the gamma mode again to retry.");
+                    }
+                }
+                logMessage(L"DWM actual mode=" + std::to_wstring(index(current_.mode)) +
+                           L"; SDR overlays=" + std::to_wstring(static_cast<unsigned>(current_.overlays)));
                 updateTooltip();
             } else {
                 refresh();
@@ -300,11 +359,7 @@ private:
                 }
                 // 保留用户选择；HDR 暂时关闭时恢复原生，重新开启后再应用。
                 // 校验失败后不循环重启 DWM，须等待状态变化或用户重新选择。
-                const Mode target = automaticTarget(desired_, hdr_);
-                if (!automaticBlocked_ && hdr_ != HdrState::Unavailable &&
-                    index(target) < selectableCount && current_.mode != Mode::Unknown &&
-                    current_.mode != target)
-                    startWork(target);
+                reconcile();
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -333,19 +388,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         int count=0;
         auto args=CommandLineToArgvW(GetCommandLineW(),&count);
         if (!args) fail(L"Read command line");
-        bool gamma22=false, valid=true;
+        bool gamma22=false, composeSdrOverlays=false, valid=true;
         for (int i=1;i<count;++i) {
             if (wcscmp(args[i],L"--windows-only")==0) {} // 兼容早期 Windows-only 启动命令。
             else if (wcscmp(args[i],L"--gamma22")==0) gamma22=true;
             else if (wcscmp(args[i],L"--quiet")==0) quiet=true;
+            else if (wcscmp(args[i],L"--compose-sdr-overlays")==0) composeSdrOverlays=true;
             else valid=false;
         }
         LocalFree(args);
-        if (!valid) fail(L"Supported options: --gamma22 --quiet", ERROR_INVALID_PARAMETER);
+        if (!valid) fail(L"Supported options: --gamma22 --quiet --compose-sdr-overlays", ERROR_INVALID_PARAMETER);
         Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\Codex.SdrGamma.Tray.1"));
         if (!singleton.value) fail(L"Create tray instance lock");
         if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-        Tray tray(instance,quiet,gamma22);
+        Tray tray(instance,quiet,gamma22,composeSdrOverlays);
         return tray.run(instance);
     } catch (const Failure& error) {
         logMessage(errorText(error));
