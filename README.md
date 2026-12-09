@@ -36,7 +36,7 @@ Display notifications and a two-second monitor update the HDR and DWM state. A n
 
 An SDR sRGB window may use a hardware overlay (MPO) or DirectFlip when unobscured, bypassing the patched conversion. If a popup causes the window to be composited again, its shadows can jump between the Windows curve and the selected gamma without any mode change in the tray.
 
-On the verified **`dwmcore.dll` 10.0.26100.9949 x64 image**, select **Keep SDR overlays in DWM** in the tray while HDR is active. Select a non-Native curve if needed. This experimental option keeps unprotected, full-range sRGB/BT.709 RGB candidates on the DWM compositing path instead of promoting them to MPO or DirectFlip. It leaves other surface color spaces and the protected-content policy in place. No system-wide MPO setting is changed.
+When the DWM overlay code is recognized, select **Keep SDR overlays in DWM** in the tray while HDR is active. Select a non-Native curve if needed. This experimental option keeps unprotected, full-range sRGB/BT.709 RGB candidates on the DWM compositing path instead of promoting them to MPO or DirectFlip. It leaves other surface color spaces and the protected-content policy in place. No system-wide MPO setting is changed.
 
 Toggling an active overlay fix restarts DWM once, like changing the gamma mode. Use the same menu item or **Native** to reverse it. The option is off by default and is not saved by the tray. With an active WCG SDR display (Windows automatic color management), an unknown display state or an unsupported DWM image, no new overlay patch is applied. The existing HDR-aware gamma behavior remains available.
 
@@ -49,6 +49,12 @@ Fuck-sRGB.exe --gamma22 --quiet
 `--gamma22` selects gamma 2.2 at startup. Without it, the tray initially follows the currently observed DWM mode. `--quiet` suppresses warning/error dialogs; errors and state transitions are recorded in `logs/startup.log` beside the executable. The tray icon remains available. `--windows-only` is accepted as a compatibility alias; this build is always DWM-only.
 
 `--compose-sdr-overlays` requests the same optional overlay fix at startup. Use it with `--gamma22` to enable both in one DWM restart. The installer does not add it to the sign-in task automatically.
+
+To opt in to both at sign-in, pass `-ComposeSdrOverlays` when installing:
+
+```powershell
+.\install-startup.ps1 -ExecutablePath .\Fuck-sRGB.exe -ComposeSdrOverlays
+```
 
 ## Elevated, silent startup at sign-in
 
@@ -81,6 +87,10 @@ To stop the correction as well, select Native and exit the tray. Removing the sc
 Requires Windows 11 x64 and a driver supporting the current display configuration APIs. The disk scanner has matched all six target shaders in `dwmcore.dll` **10.0.26100.9711**, **10.0.26100.9818**, and **10.0.26100.9949**. Compatibility is decided by shader contents, not the DLL version string.
 
 The scanner parses DXBC libraries in the read-only data section of the on-disk system DLL and requires each full SHA-256 shader signature to appear exactly once. It verifies the original constants and library checksums, prepares the curve variants, and recomputes the shader and container checksums. On a mode change it restarts the current session's DWM and briefly suspends the new instance while applying verified edits to copy-on-write pages. It validates the resulting library hashes before resuming DWM. System files on disk are not modified.
+
+Overlay support recognizes two verified x64 layouts from `10.0.26100.9949`. The original `a3c7441a…` image retains its exact-file profile. The `40579ecf…` family uses a whole-function fingerprint of `COverlayContext::CheckAndRecordOverlayCandidate`, its unwind layout, the bitmap interface and the hardware-protection helper. Only external rel32 and RIP-relative address operands are normalized; instructions, internal branches, stack offsets and vtable slots must still match. The matcher finds a unique function through the PE exception directory and rebuilds the patch using that image's actual call targets. This accepts relocated copies of the same verified layout without relying on a Windows version string or whole-file hash.
+
+Before a live write, the complete mapped `.text` must match the actual on-disk image. After the transaction it must match the dynamically prepared patched image. Unknown or ambiguous layouts are rejected. The new layout keeps all changes inside the original function and preserves its stack and unwind metadata.
 
 ## Limitations
 
@@ -116,6 +126,16 @@ To verify the optional overlay image, run the following in the same developer pr
 cl /nologo /std:c++17 /W4 /WX /O2 /utf-8 /EHsc /MT /guard:cf /Fe:overlay-image.exe tests\overlay-image.cpp /link /guard:cf bcrypt.lib advapi32.lib user32.lib shell32.lib
 overlay-image.exe
 ```
+
+`tests/overlay-fingerprint.cpp` checks relocated-function matching and rejection of changed instructions, unwind data, CFG targets and ambiguous matches; packaging runs it automatically. The optional instruction-level check uses Unicorn 2.1.4 and an exported image-test plan:
+
+```bat
+overlay-image.exe --dump-plan overlay-plan.json
+python -m pip install unicorn==2.1.4
+python tests\overlay-code.py overlay-plan.json
+```
+
+This compares the compacted geometry instructions against the native instructions and exercises SDR/HDR, color-space and protected-content branches in an emulator. It does not execute the DLL or patch DWM.
 
 ## Acknowledgments
 

@@ -1,6 +1,7 @@
 ﻿param(
     [string]$ExecutablePath = (Join-Path $PSScriptRoot 'Fuck-sRGB.exe'),
-    [switch]$Remove
+    [switch]$Remove,
+    [switch]$ComposeSdrOverlays
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     else {
         $source = (Get-Item -LiteralPath $ExecutablePath).FullName
         $arguments += @('-ExecutablePath', ('"' + $source + '"'))
+        if ($ComposeSdrOverlays) { $arguments += '-ComposeSdrOverlays' }
     }
     $child = Start-Process -FilePath $powershell -ArgumentList $arguments -Verb RunAs `
         -WindowStyle Hidden -Wait -PassThru
@@ -62,6 +64,7 @@ $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 foreach ($process in @(Get-Process -Name 'Fuck-sRGB', 'Fuck-sRGB-Windows' -ErrorAction SilentlyContinue)) {
     if ($process.SessionId -eq $session -and $process.Path -in @($target, $oldPortable)) {
         Stop-Process -InputObject $process
+        if (!$process.WaitForExit(10000)) { throw 'The running tray did not exit before replacement.' }
     }
 }
 if ($source.FullName -ne $target) { Copy-Item -LiteralPath $source.FullName -Destination $target -Force }
@@ -69,7 +72,9 @@ if ((Get-FileHash -LiteralPath $source.FullName).Hash -ne (Get-FileHash -Literal
     throw 'Installed executable hash verification failed.'
 }
 
-$action = New-ScheduledTaskAction -Execute $target -Argument '--gamma22 --quiet' -WorkingDirectory $install
+$startupArguments = '--gamma22 --quiet'
+if ($ComposeSdrOverlays) { $startupArguments += ' --compose-sdr-overlays' }
+$action = New-ScheduledTaskAction -Execute $target -Argument $startupArguments -WorkingDirectory $install
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.User.Value
 $trigger.Delay = 'PT15S'
 $runAs = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Highest
@@ -82,7 +87,7 @@ Start-ScheduledTask -TaskName $taskName
 [pscustomobject]@{
     TaskName = $taskName
     Executable = $target
-    Arguments = '--gamma22 --quiet'
+    Arguments = $startupArguments
     RunLevel = 'Highest'
     LogonType = 'Interactive'
     Delay = 'PT15S'

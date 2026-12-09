@@ -40,9 +40,13 @@ Fuck sRGB：Windows x64 部署说明
 可选：SDR 窗口开关弹窗时暗部跳变
 - 如果普通 SDR 窗口在弹窗出现和消失时切换亮度，可在确认 HDR 已开启后，
   右击托盘图标，勾选 Keep SDR overlays in DWM。它会让受影响的 SDR 平面留在 DWM 合成。
-- 这是默认关闭的实验选项，只支持已核对的 dwmcore.dll 10.0.26100.9949 x64 镜像。
+- 这是默认关闭的实验选项，支持已核对的 dwmcore.dll x64 函数布局。
+  新布局采用函数指纹匹配，可识别函数位置或相对调用地址不同、但指令与内部布局相同的镜像。
+  栈布局、关键调用或指令发生变化时不应用补丁；版本号不作为识别依据。
   不会全局关闭 MPO，也不会改浏览器或 VS Code 的设置。
 - 开关生效时会重启 DWM 一次。若效果不理想，再取消勾选，或选择 Native 恢复。
+- 如需与 Gamma2.2 一起登录自启，在 PowerShell 中安装时使用：
+  .\install-startup.ps1 -ExecutablePath .\Fuck-sRGB.exe -ComposeSdrOverlays
 
 停止与移除自启
 1. 若要立即撤销修正，先在托盘选择 Native，再选择 Exit。

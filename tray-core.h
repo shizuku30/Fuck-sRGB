@@ -222,9 +222,9 @@ struct Span {
 };
 
 void patch(HANDLE process, Module m, const Sha256& sha, const dwmShaders::Plan& plan, Mode mode,
-           bool composeSdrOverlays = false) {
+           const dwmOverlays::Plan* overlays = nullptr) {
     if (stateOf(process, m, sha, plan) != Mode::Srgb) fail(L"Original shader library check", ERROR_INVALID_DATA);
-    if (composeSdrOverlays && dwmOverlays::inspect(process, m, sha) != dwmOverlays::State::Native)
+    if (overlays && dwmOverlays::inspect(process, m, sha, *overlays) != dwmOverlays::State::Native)
         fail(L"Original DWM overlay policy check", ERROR_INVALID_DATA);
     SYSTEM_INFO sys{};
     GetSystemInfo(&sys);
@@ -251,14 +251,14 @@ void patch(HANDLE process, Module m, const Sha256& sha, const dwmShaders::Plan& 
         if (edit.value[0] != edit.value[index(mode)])
             addByte(m.address + edit.offset, edit.value[0], edit.value[index(mode)], PAGE_READONLY);
     }
-    if (composeSdrOverlays) {
+    if (overlays) {
         // Both edits share a transaction on the suspended replacement.
-        for (const auto& edit : dwmOverlays::edits) {
+        for (const auto& edit : overlays->edits) {
             const auto address = m.address + edit.offset;
-            std::vector<Byte> original(edit.size);
+            std::vector<Byte> original(edit.bytes.size());
             if (!readMemory(process, address, original.data(), original.size()))
                 fail(L"Read original DWM overlay policy");
-            for (size_t i = 0; i < edit.size; ++i)
+            for (size_t i = 0; i < edit.bytes.size(); ++i)
                 if (original[i] != edit.bytes[i])
                     addByte(address + i, original[i], edit.bytes[i], PAGE_EXECUTE_READ);
         }
@@ -285,8 +285,8 @@ void patch(HANDLE process, Module m, const Sha256& sha, const dwmShaders::Plan& 
     };
 
     const auto flushCode = [&] {
-        return FlushInstructionCache(process, reinterpret_cast<const void*>(m.address + dwmOverlays::textRva),
-                                     dwmOverlays::textSize) != FALSE;
+        return FlushInstructionCache(process, reinterpret_cast<const void*>(m.address + overlays->textRva),
+                                     overlays->textSize) != FALSE;
     };
     size_t attempted = 0;
     try {
@@ -304,15 +304,15 @@ void patch(HANDLE process, Module m, const Sha256& sha, const dwmShaders::Plan& 
             if (!write(span.address, span.after)) fail(L"Write DWM patch bytes");
         }
         if (stateOf(process, m, sha, plan) != mode) fail(L"Patched shader library verification", ERROR_INVALID_DATA);
-        if (composeSdrOverlays) {
-            if (dwmOverlays::inspect(process, m, sha) != dwmOverlays::State::Composited)
+        if (overlays) {
+            if (dwmOverlays::inspect(process, m, sha, *overlays) != dwmOverlays::State::Composited)
                 fail(L"Patched DWM overlay policy verification", ERROR_INVALID_DATA);
             if (!flushCode()) fail(L"Flush DWM overlay instructions");
         }
     } catch (...) {
         bool restored = true;
         for (size_t i = 0; i < attempted; ++i) restored &= write(spans[i].address, spans[i].before);
-        if (composeSdrOverlays && attempted) restored &= flushCode();
+        if (overlays && attempted) restored &= flushCode();
         restored &= restoreProtection();
         if (!restored && !TerminateProcess(process, 0))
             fail(L"Roll back the patch and recover DWM");
@@ -363,7 +363,7 @@ struct Patcher {
         Sha256 sha;
         const auto disk = readDwmCore();
         const auto plan = dwmShaders::locate(disk, sha);
-        const bool overlaySupported = dwmOverlays::supported(disk, sha);
+        const auto overlays = dwmOverlays::locate(disk, sha);
         DebugPrivilege debug;
         DWORD pid = currentDwm(session);
         if (!pid) fail(L"Find DWM for the current session", ERROR_NOT_FOUND);
@@ -372,7 +372,7 @@ struct Patcher {
         verifyImage(process, exe);
         const auto module = findModule(pid, dll);
         return {pid, stateOf(process, module, sha, plan),
-                overlaySupported ? dwmOverlays::inspect(process, module, sha) : dwmOverlays::State::Unavailable};
+                dwmOverlays::inspect(process, module, sha, overlays)};
     }
 
     Current set(Mode mode, bool composeSdrOverlays = false) const {
@@ -381,7 +381,7 @@ struct Patcher {
         Sha256 sha;
         const auto disk = readDwmCore();
         const auto plan = dwmShaders::locate(disk, sha);
-        const bool overlaySupported = dwmOverlays::supported(disk, sha);
+        const auto overlayPlan = dwmOverlays::locate(disk, sha);
         DebugPrivilege debug;
         DWORD old = currentDwm(session);
         if (!old) fail(L"Find DWM for the current session", ERROR_NOT_FOUND);
@@ -390,8 +390,7 @@ struct Patcher {
         verifyImage(process, exe);
         const auto oldModule = findModule(old, dll);
         const Mode current = stateOf(process, oldModule, sha, plan);
-        const auto overlays = overlaySupported ? dwmOverlays::inspect(process, oldModule, sha)
-                                               : dwmOverlays::State::Unavailable;
+        const auto overlays = dwmOverlays::inspect(process, oldModule, sha, overlayPlan);
         if (current == Mode::Unknown) fail(L"DWM shaders do not match a supported gamma mode", ERROR_INVALID_DATA);
         const Current before{old, current, overlays};
         const bool hadOverlayFix = overlays == dwmOverlays::State::Composited;
@@ -420,8 +419,7 @@ struct Patcher {
                     if (mode == Mode::Srgb) {
                         if (stateOf(replacement, module, sha, plan) != Mode::Srgb)
                             fail(L"Verify the restored native shaders", ERROR_INVALID_DATA);
-                        const auto restoredOverlay = overlaySupported ? dwmOverlays::inspect(replacement, module, sha)
-                                                                     : dwmOverlays::State::Unavailable;
+                        const auto restoredOverlay = dwmOverlays::inspect(replacement, module, sha, overlayPlan);
                         if (hadOverlayFix && restoredOverlay != dwmOverlays::State::Native)
                             fail(L"Verify the restored DWM overlay policy", ERROR_INVALID_DATA);
                         return {pid, Mode::Srgb, restoredOverlay};
@@ -430,11 +428,10 @@ struct Patcher {
                         // can create its shaders. The tray reconciles display
                         // changes; do not query the display stack while suspended.
                         Suspension suspended(replacement, suspend, resume);
-                        patch(replacement, module, sha, plan, mode, composeSdrOverlays);
+                        patch(replacement, module, sha, plan, mode, composeSdrOverlays ? &overlayPlan : nullptr);
                         suspended.finish();
                         const auto appliedOverlay = composeSdrOverlays ? dwmOverlays::State::Composited
-                            : overlaySupported ? dwmOverlays::inspect(replacement, module, sha)
-                                               : dwmOverlays::State::Unavailable;
+                            : dwmOverlays::inspect(replacement, module, sha, overlayPlan);
                         if (hadOverlayFix && !composeSdrOverlays && appliedOverlay != dwmOverlays::State::Native)
                             fail(L"Verify the restored DWM overlay policy", ERROR_INVALID_DATA);
                         return {pid, mode, appliedOverlay};
